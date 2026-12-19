@@ -83,7 +83,7 @@ impl FunctionNode {
             module_path,
             kind,
             file_path,
-            line_number: None, // To be set later with span information
+            line_number: Some(item.sig.fn_token.span.start().line),
             signature,
             is_async,
             is_unsafe,

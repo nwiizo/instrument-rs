@@ -10,7 +10,7 @@ pub mod validation;
 
 use crate::Result;
 use crate::detector::{GapSeverity, InstrumentationGap};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub use insertion::{PlannedInsertion, apply_insertions, plan_insertions};
@@ -104,7 +104,7 @@ impl Fixer {
     /// Apply fixes to all detected gaps
     pub fn apply_fixes(&self, gaps: Vec<InstrumentationGap>) -> Result<FixResult> {
         // Group gaps by file
-        let mut gaps_by_file: HashMap<PathBuf, Vec<InstrumentationGap>> = HashMap::new();
+        let mut gaps_by_file: BTreeMap<PathBuf, Vec<InstrumentationGap>> = BTreeMap::new();
 
         for gap in gaps {
             gaps_by_file
@@ -120,7 +120,11 @@ impl Fixer {
         let total_gaps: usize = gaps_by_file.values().map(|v| v.len()).sum();
 
         for (file_path, file_gaps) in gaps_by_file {
-            let result = self.fix_file(&file_path, file_gaps)?;
+            let remaining = self
+                .config
+                .max_fixes
+                .map(|max| max.saturating_sub(total_applied));
+            let result = self.fix_file(&file_path, file_gaps, remaining)?;
 
             for attempt in &result.attempts {
                 match &attempt.status {
@@ -142,7 +146,12 @@ impl Fixer {
         })
     }
 
-    fn fix_file(&self, path: &PathBuf, gaps: Vec<InstrumentationGap>) -> Result<FileFixResult> {
+    fn fix_file(
+        &self,
+        path: &PathBuf,
+        gaps: Vec<InstrumentationGap>,
+        remaining: Option<usize>,
+    ) -> Result<FileFixResult> {
         // Read the file
         let original_content = match std::fs::read_to_string(path) {
             Ok(content) => content,
@@ -187,7 +196,7 @@ impl Fixer {
         }
 
         // Apply max_fixes limit
-        let gaps_to_fix: Vec<_> = if let Some(max) = self.config.max_fixes {
+        let gaps_to_fix: Vec<_> = if let Some(max) = remaining {
             let mut gaps = filtered_gaps;
             if gaps.len() > max {
                 let skipped: Vec<_> = gaps.drain(max..).collect();
@@ -227,8 +236,7 @@ impl Fixer {
             // Find the insertion that matches this gap's line
             let insertion = insertions
                 .iter()
-                .find(|i| i.target_line == gap.location.line)
-                .or_else(|| insertions.first());
+                .find(|i| i.target_line == gap.location.line);
 
             let diff = insertion.map(|ins| {
                 report::generate_diff(
@@ -253,29 +261,7 @@ impl Fixer {
 
         // Apply changes if not dry-run
         let (modified_content, backup_path) = if self.config.apply && !insertions.is_empty() {
-            // First, ensure use statement exists
-            let (source_with_use, use_added) = insertion::ensure_use_statement(&original_content);
-
-            // Re-plan insertions if use statement was added (line numbers shifted)
-            let adjusted_insertions = if use_added {
-                // Recalculate with adjusted line numbers
-                let adjusted_gaps: Vec<_> = gaps_to_fix
-                    .iter()
-                    .map(|g| {
-                        let mut adjusted = g.clone();
-                        adjusted.location.line += 1; // Account for added use statement
-                        adjusted
-                    })
-                    .collect();
-                let gap_refs: Vec<_> = adjusted_gaps.iter().collect();
-                plan_insertions(&source_with_use, &gap_refs)
-            } else {
-                insertions.clone()
-            };
-
-            // Then apply attribute insertions
-            let new_content = apply_insertions(&source_with_use, &adjusted_insertions);
-
+            let new_content = apply_insertions(&original_content, &insertions);
             // Validate syntax
             if let Err(e) = validate_syntax(&new_content) {
                 // Mark all attempts as failed

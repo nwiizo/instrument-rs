@@ -202,7 +202,9 @@ impl PatternSet {
         // Module patterns
         pattern_set.modules = vec![
             Pattern::simple("mod tests", 1.0).with_description("Standard test module"),
-            Pattern::simple("mod test", 0.9).with_description("Alternative test module"),
+            Pattern::regex(r"\bmod\s+test\b", 0.9).with_description("Alternative test module"),
+            Pattern::regex(r"\bmod\s+test_(helpers|fixtures|utils)\b", 0.9)
+                .with_description("Shared test helpers and fixtures"),
             Pattern::regex(r"mod \w+_tests", 0.8).with_description("Named test module"),
             Pattern::simple("#[cfg(test)]", 0.9).with_description("Test configuration"),
         ];

@@ -276,8 +276,10 @@ impl PatternMatcher {
                         result.add_match(&pattern.pattern, pattern.weight, capture.as_str());
                     }
                 }
-            } else if text.contains(&pattern.pattern) {
-                result.add_match(&pattern.pattern, pattern.weight, &pattern.pattern);
+            } else if !pattern.pattern.is_empty() {
+                for matched in text.matches(pattern.pattern.as_str()) {
+                    result.add_match(&pattern.pattern, pattern.weight, matched);
+                }
             }
         }
     }

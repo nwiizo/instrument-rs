@@ -1,52 +1,18 @@
 # Changelog
 
-All notable changes to instrument-rs will be documented in this file.
+## [0.2.0] - 2026-12-19
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+First GitHub release.
 
-## [Unreleased]
+- Follow direct calls from resolved endpoint handlers and parse multiline
+  Axum registrations from Rust syntax.
+- Recognize chained HTTP methods, destructured handler parameters and
+  calls to functions in parent modules. Count repeated custom matches.
+- Apply path filters to analysis, previews, edits and coverage checks.
+  Reject empty matches, missing files and invalid thresholds.
+- Deduplicate repeated handler registrations and locate existing attributes
+  on the actual function. Preview fixes without writing files.
+- Preserve existing backups, bound edits across files and skip argument
+  recording in generated tracing attributes.
 
-### Added
-- Initial release of instrument-rs
-- AST-based code analysis using `syn` crate
-- Call graph construction with cross-module resolution
-- Pattern matching system for identifying code constructs
-- Web framework detection (Axum, Actix-web, Rocket, Tonic)
-- Mutation testing with multiple operators
-- Coverage tracking instrumentation
-- Multiple output formats (JSON, HTML, Mermaid, DOT)
-- Configuration file support (TOML)
-- CLI interface with subcommands
-- Parallel processing for performance
-- Comprehensive documentation
-
-### Framework Support
-- Axum: Handler detection, middleware analysis, route extraction
-- Actix-web: Service detection, actor analysis, handler identification
-- Rocket: Route handler detection, guard analysis, fairing support
-- Tonic: gRPC service detection, method analysis, interceptor support
-
-### Mutation Operators
-- Arithmetic operator replacement (+, -, *, /, %)
-- Comparison operator replacement (<, >, <=, >=, ==, !=)
-- Logical operator replacement (&&, ||, !)
-- Assignment operator replacement (+=, -=, *=, /=, %=)
-- Statement deletion
-- Constant replacement
-- Return value replacement
-- Function call replacement
-- Loop condition modification
-
-### Output Formats
-- Human-readable console output with colors
-- JSON for CI/CD integration
-- HTML reports with syntax highlighting
-- Mermaid diagrams for documentation
-- DOT format for Graphviz
-- LCOV format for coverage tools
-- JUnit XML for test reports
-
-## [0.1.0] - TBD
-
-Initial public release. See Unreleased section for features.
+The [walkthrough](CLI_USAGE.md) includes a buildable Axum project.

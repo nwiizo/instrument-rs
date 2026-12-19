@@ -4,7 +4,21 @@ use instrument_rs::framework::web::{AxumDetector, FrameworkDetector, HttpMethod}
 use syn::parse_quote;
 
 #[test]
-#[ignore = "Framework detection needs implementation"]
+fn chained_methods_preserve_registration_order_and_qualified_handlers() {
+    let tree: syn::File = parse_quote! {
+        fn routes() -> Router {
+            Router::new().route("/users", axum::routing::get(api::list).post(api::create))
+        }
+    };
+    let endpoints = AxumDetector::new().extract_endpoints(&tree);
+    assert_eq!(endpoints.len(), 2);
+    assert_eq!(endpoints[0].method, HttpMethod::Get);
+    assert_eq!(endpoints[0].handler, "api::list");
+    assert_eq!(endpoints[1].method, HttpMethod::Post);
+    assert_eq!(endpoints[1].handler, "api::create");
+}
+
+#[test]
 fn test_axum_endpoint_detection() {
     let detector = AxumDetector::new();
 
@@ -62,7 +76,6 @@ fn test_axum_endpoint_detection() {
 }
 
 #[test]
-#[ignore = "Framework detection needs implementation"]
 fn test_axum_handler_detection() {
     let detector = AxumDetector::new();
 
@@ -97,7 +110,6 @@ fn test_axum_handler_detection() {
 }
 
 #[test]
-#[ignore = "Framework detection needs implementation"]
 fn test_nested_router_detection() {
     let detector = AxumDetector::new();
 
@@ -129,7 +141,6 @@ fn test_nested_router_detection() {
 }
 
 #[test]
-#[ignore = "Framework detection needs implementation"]
 fn test_middleware_detection() {
     let detector = AxumDetector::new();
 
@@ -152,7 +163,6 @@ fn test_middleware_detection() {
 }
 
 #[test]
-#[ignore = "Framework detection needs implementation"]
 fn test_http_method_parsing() {
     use instrument_rs::framework::web::HttpMethod;
 

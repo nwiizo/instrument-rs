@@ -6,16 +6,33 @@ mod tests {
         CacheCrate, DatabaseCrate, DetectionContext, FrameworkCrate, HttpClientCrate,
         ObservabilityCrate, ProjectDependencies,
     };
-    use std::path::Path;
+    fn fixture() -> ProjectDependencies {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"
+            [package]
+            name = "service"
+            edition = "2024"
+            version = "0.1.0"
+            [lib]
+            path = "lib.rs"
+            [dependencies]
+            axum = "0.8"
+            sqlx = "0.8"
+            reqwest = "0.12"
+            redis = "0.32"
+            tracing = "0.1"
+        "#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "").unwrap();
+        ProjectDependencies::from_manifest(dir.path()).unwrap()
+    }
 
     #[test]
-    #[ignore = "Requires /tmp/e2e-test-project to exist locally"]
     fn test_e2e_project_dependency_detection() {
-        let path = Path::new("/tmp/e2e-test-project");
-        let deps = ProjectDependencies::from_manifest(path).unwrap();
-
-        println!("\n=== Dependency Detection Results ===");
-        println!("Summary:\n{}", deps.summary());
+        let deps = fixture();
 
         // Verify framework detection
         assert!(
@@ -51,16 +68,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires /tmp/e2e-test-project to exist locally"]
     fn test_detection_context_with_e2e_deps() {
-        let path = Path::new("/tmp/e2e-test-project");
-        let deps = ProjectDependencies::from_manifest(path).unwrap();
-        let ctx = DetectionContext::from_deps(deps);
-
-        println!("\n=== Detection Context ===");
-        println!("DB Priority: {}", ctx.db_priority);
-        println!("HTTP Priority: {}", ctx.http_priority);
-        println!("Cache Priority: {}", ctx.cache_priority);
+        let ctx = DetectionContext::from_deps(fixture());
 
         // With sqlx in deps, should detect DB operations
         assert!(ctx.is_likely_db_operation("query_users"));

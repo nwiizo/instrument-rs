@@ -64,15 +64,10 @@ impl AstAnalyzer {
     /// }
     /// ```
     pub fn analyze(&self, source_file: SourceFile) -> Result<AnalysisResult> {
-        // Use the visitor to perform the analysis
-        let result = crate::ast::visitor::analyze_ast(source_file);
-        Ok(result)
+        Ok(crate::ast::visitor::analyze_ast(source_file))
     }
 
-    /// Analyze multiple source files in parallel
-    ///
-    /// This method uses rayon to analyze multiple files concurrently,
-    /// improving performance for large codebases.
+    /// Analyze source files in input order, stopping at the first error.
     ///
     /// # Arguments
     ///
@@ -86,8 +81,6 @@ impl AstAnalyzer {
     ///
     /// Returns an error if any file analysis fails
     pub fn analyze_multiple(&self, source_files: Vec<SourceFile>) -> Result<Vec<AnalysisResult>> {
-        // For now, analyze sequentially. In future, we can optimize with parallel processing
-        // when SourceFile implements Send + Sync traits
         source_files
             .into_iter()
             .map(|file| self.analyze(file))

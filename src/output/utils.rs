@@ -37,7 +37,7 @@ pub mod colors {
 
 /// Style text with color if enabled
 pub fn colorize(text: &str, color: &str, use_color: bool) -> String {
-    if use_color && atty::is(atty::Stream::Stdout) {
+    if use_color && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         format!("{}{}{}", color, text, colors::RESET)
     } else {
         text.to_string()

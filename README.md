@@ -48,8 +48,6 @@ A Rust CLI tool for analyzing code and detecting optimal instrumentation points 
 ## 📦 Installation
 
 ```bash
-# Install from crates.io (coming soon)
-cargo install instrument-rs
 
 # Build from source
 git clone https://github.com/nwiizo/instrument-rs
@@ -58,6 +56,8 @@ cargo build --release
 ```
 
 ## 🚀 Quick Start
+
+Follow the [Axum walkthrough](CLI_USAGE.md) to preview one missing span, apply it on a scratch copy and check the result. See the [roadmap](ROADMAP.md) for the current limits.
 
 ```bash
 # Basic usage - analyze current directory
@@ -172,7 +172,7 @@ OPTIONS:
     --trace-from-endpoints           Trace from HTTP/gRPC endpoints
     --framework <FRAMEWORK>          Framework [auto|axum|actix|rocket|tonic]
     -f, --format <FORMAT>            Output format [human|json|mermaid]
-    --filter-path <REGEX>            Filter paths by pattern (regex)
+    --filter-path <REGEX>            Limit analysis, checks and fixes to matching Rust files
     --max-depth <NUM>                Maximum call graph depth [default: 10]
     --threshold <FLOAT>              Detection threshold (0.0-1.0) [default: 0.8]
     --include-tests                  Include test functions in analysis

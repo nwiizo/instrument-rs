@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 /// Returns the path to the backup file.
 pub fn create_backup(path: &Path) -> Result<PathBuf> {
     let backup_path = path.with_extension("rs.bak");
-    fs::copy(path, &backup_path)?;
+    let mut original = fs::File::open(path)?;
+    let mut backup = fs::File::create_new(&backup_path)?;
+    backup.set_permissions(original.metadata()?.permissions())?;
+    std::io::copy(&mut original, &mut backup)?;
     Ok(backup_path)
 }
 

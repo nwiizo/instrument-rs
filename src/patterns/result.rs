@@ -231,8 +231,24 @@ impl MatchResult {
         // Calculate total weight
         let total_weight: f64 = self.matches.iter().map(|m| m.weight).sum();
 
-        // Normalize confidence to 0.0-1.0 range
-        self.confidence = (total_weight / self.matches.len().max(1) as f64).min(1.0);
+        // Generic names and imports cannot dilute an explicit test attribute.
+        let average = total_weight / self.matches.len().max(1) as f64;
+        self.confidence = self
+            .matches
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.pattern.as_str(),
+                    "#[test]"
+                        | "#[tokio::test]"
+                        | "#[async_std::test]"
+                        | "#[quickcheck]"
+                        | "#[proptest]"
+                )
+            })
+            .map(|m| m.weight)
+            .fold(average, f64::max)
+            .clamp(0.0, 1.0);
 
         // Calculate category scores based on patterns
         self.calculate_category_scores();
@@ -241,7 +257,19 @@ impl MatchResult {
         self.category = self
             .category_scores
             .iter()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .max_by(|a, b| {
+                a.1.total_cmp(b.1).then_with(|| {
+                    // A property test can also have a conventional test_ name.
+                    let rank = |category: &Category| match category {
+                        Category::PropertyTest | Category::TestUtility => 2,
+                        Category::UnitTest => 0,
+                        _ => 1,
+                    };
+                    rank(a.0)
+                        .cmp(&rank(b.0))
+                        .then_with(|| a.0.name().cmp(b.0.name()))
+                })
+            })
             .map(|(cat, _)| *cat)
             .unwrap_or(Category::Unknown);
     }

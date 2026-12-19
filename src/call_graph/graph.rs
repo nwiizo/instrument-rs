@@ -176,6 +176,32 @@ impl CallGraph {
         visited
     }
 
+    pub(crate) fn reachable_subgraph(&self, roots: &[String], max_depth: usize) -> Self {
+        let mut graph = Self::new();
+        let mut queue: VecDeque<_> = roots.iter().map(|id| (id.clone(), 0)).collect();
+        while let Some((id, depth)) = queue.pop_front() {
+            if graph.nodes.contains_key(&id) {
+                continue;
+            }
+            if let Some(mut node) = self.get_node(&id).cloned() {
+                node.calls.clear();
+                node.called_by.clear();
+                graph.add_node(node);
+                if depth < max_depth {
+                    for next in self.get_callees(&id).into_iter().flatten() {
+                        queue.push_back((next.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+        for edge in &self.edges {
+            if graph.nodes.contains_key(&edge.from) && graph.nodes.contains_key(&edge.to) {
+                graph.add_edge(edge.clone());
+            }
+        }
+        graph
+    }
+
     /// Finds all nodes that can reach a given target node
     ///
     /// # Arguments

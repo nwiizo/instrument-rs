@@ -15,6 +15,8 @@ use std::path::PathBuf;
     name = "instrument-rs",
     about = "Detect optimal instrumentation points for observability",
     version,
+    propagate_version = true,
+    after_long_help = "Inspect a request path before editing\n  instrument-rs . --filter-path 'src/api/' --format mermaid\n  instrument-rs . --filter-path 'src/api/' --dry-run\n\nUse the same path filter to review the graph and preview edits.",
     author
 )]
 struct Cli {
@@ -35,15 +37,15 @@ struct Cli {
     format: OutputFormat,
 
     /// Filter paths by pattern (regex)
-    #[arg(long)]
-    filter_path: Option<String>,
+    #[arg(long, global = true)]
+    filter_path: Option<regex::Regex>,
 
     /// Maximum call graph depth
     #[arg(long, default_value = "10")]
     max_depth: usize,
 
     /// Detection threshold (0.0-1.0)
-    #[arg(long, default_value = "0.8")]
+    #[arg(long, default_value = "0.8", value_parser = parse_threshold::<1>)]
     threshold: f64,
 
     /// Include test functions in analysis
@@ -109,7 +111,7 @@ enum Commands {
         paths: Vec<PathBuf>,
 
         /// Minimum coverage threshold (0-100)
-        #[arg(long, default_value = "80")]
+        #[arg(long, default_value = "80", value_parser = parse_threshold::<100>)]
         threshold: f64,
 
         /// Only consider critical gaps (ignore minor/major)
@@ -120,6 +122,14 @@ enum Commands {
         #[arg(short, long, value_enum, default_value = "human")]
         format: OutputFormat,
     },
+}
+
+fn parse_threshold<const MAX: u8>(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|number| (0.0..=f64::from(MAX)).contains(number))
+        .ok_or_else(|| format!("expected a finite number between 0 and {MAX}"))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -162,8 +172,8 @@ fn check_coverage(
     let config = build_config(cli);
     let analyzer = Analyzer::new(config);
 
-    let paths: Vec<&str> = paths.iter().map(|p| p.to_str().unwrap_or(".")).collect();
-    let result = analyzer.analyze(&paths)?;
+    let result =
+        analyzer.analyze_scoped(paths, cli.filter_path.as_ref(), cli.trace_from_endpoints)?;
 
     // Calculate gap-based coverage (more accurate)
     let total_points = result.stats.instrumentation_points;
@@ -259,12 +269,11 @@ fn analyze(cli: &Cli) -> anyhow::Result<()> {
     let config = build_config(cli);
     let analyzer = Analyzer::new(config);
 
-    let paths: Vec<&str> = cli
-        .paths
-        .iter()
-        .map(|p| p.to_str().unwrap_or("."))
-        .collect();
-    let result = analyzer.analyze(&paths)?;
+    let result = analyzer.analyze_scoped(
+        &cli.paths,
+        cli.filter_path.as_ref(),
+        cli.trace_from_endpoints,
+    )?;
 
     // Handle fix mode
     if cli.fix || cli.dry_run {
@@ -278,7 +287,7 @@ fn analyze(cli: &Cli) -> anyhow::Result<()> {
     };
 
     let options = FormatterOptions {
-        use_colors: atty::is(atty::Stream::Stdout),
+        use_colors: std::io::IsTerminal::is_terminal(&std::io::stdout()),
         max_depth: Some(cli.max_depth),
         include_source: false,
         min_priority: None,
@@ -321,7 +330,7 @@ fn apply_fixes(
     let fixer = Fixer::new(fixer_config);
     let result = fixer.apply_fixes(gaps)?;
 
-    let use_colors = atty::is(atty::Stream::Stdout);
+    let use_colors = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let report = instrument_rs::fixer::format_report(&result, use_colors);
 
     println!("{}", report);

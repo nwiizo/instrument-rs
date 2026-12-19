@@ -219,20 +219,24 @@ impl GraphBuilder {
     /// Extracts module path from file path
     fn extract_module_path(&self, file_path: &Path) -> Vec<String> {
         // Simplified: extract from src/... path
-        let path_str = file_path.display().to_string();
-        if let Some(src_idx) = path_str.find("/src/") {
-            let module_part = &path_str[src_idx + 5..];
-            let module_part = module_part.trim_end_matches(".rs");
-            let module_part = module_part.replace("/", "::");
-
-            if module_part == "main" || module_part == "lib" {
-                vec![]
-            } else {
-                module_part.split("::").map(String::from).collect()
+        let mut path = Vec::new();
+        if let Some(root) = file_path.ancestors().find(|p| p.ends_with("src")) {
+            if let Ok(relative) = file_path.strip_prefix(root) {
+                path.extend(
+                    relative
+                        .parent()
+                        .into_iter()
+                        .flat_map(Path::iter)
+                        .map(|p| p.to_string_lossy().into_owned()),
+                );
             }
-        } else {
-            vec![]
         }
+        if let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) {
+            if !matches!(stem, "main" | "lib" | "mod") {
+                path.push(stem.to_owned());
+            }
+        }
+        path
     }
 
     /// Post-processes the graph to identify external boundaries and other properties
@@ -296,6 +300,12 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Trace only the already parsed files after all definitions are known.
+    pub(crate) fn trace_parsed(&mut self, source: &crate::ast::SourceFile) {
+        self.current_file = Some(source.path().to_owned());
+        CallTracer::new(self).visit_file(&source.syntax_tree);
+    }
+
     /// Adds a source file by path
     ///
     /// # Arguments
@@ -324,11 +334,15 @@ impl GraphBuilder {
 /// Visitor for tracing function calls
 struct CallTracer<'a> {
     builder: &'a mut GraphBuilder,
+    modules: Vec<String>,
 }
 
 impl<'a> CallTracer<'a> {
     fn new(builder: &'a mut GraphBuilder) -> Self {
-        Self { builder }
+        Self {
+            builder,
+            modules: Vec::new(),
+        }
     }
 
     /// Gets the current function context
@@ -341,7 +355,38 @@ impl<'a> CallTracer<'a> {
         if let Some(current_fn) = self.current_function() {
             // Try to resolve the called function
             if let Expr::Path(expr_path) = &*expr.func {
-                if let Some(resolved) = self.builder.resolver.resolve_path(&expr_path.path) {
+                if let Some(mut resolved) = self.builder.resolver.resolve_path(&expr_path.path) {
+                    let path = expr_path
+                        .path
+                        .segments
+                        .iter()
+                        .map(|seg| seg.ident.to_string())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let mut scope = current_fn.function_id.split("::").collect::<Vec<_>>();
+                    scope.pop();
+                    let mut relative = path.strip_prefix("self::").unwrap_or(&path);
+                    while let Some(rest) = relative.strip_prefix("super::") {
+                        if scope.pop().is_none() {
+                            return;
+                        }
+                        relative = rest;
+                    }
+                    let local = (!path.starts_with("crate::")).then(|| {
+                        scope.push(relative);
+                        scope.join("::")
+                    });
+                    if let Some(id) = local.filter(|id| self.builder.graph.get_node(id).is_some()) {
+                        resolved.full_path = id;
+                        resolved.is_external = false;
+                    } else if let Some(node) = self
+                        .builder
+                        .graph
+                        .get_node(path.trim_start_matches("crate::"))
+                    {
+                        resolved.full_path.clone_from(&node.id);
+                        resolved.is_external = false;
+                    }
                     let kind = if resolved.is_external {
                         CallKind::Direct
                     } else if current_fn.function_id == resolved.full_path {
@@ -403,11 +448,18 @@ impl<'a> CallTracer<'a> {
 }
 
 impl<'a> Visit<'_> for CallTracer<'a> {
+    fn visit_item_mod(&mut self, item: &syn::ItemMod) {
+        self.modules.push(item.ident.to_string());
+        syn::visit::visit_item_mod(self, item);
+        self.modules.pop();
+    }
+
     fn visit_item_fn(&mut self, item: &ItemFn) {
         // Extract function ID
-        let module_path = self
+        let mut module_path = self
             .builder
             .extract_module_path(self.builder.current_file.as_ref().unwrap());
+        module_path.extend_from_slice(&self.modules);
         let function_id = if module_path.is_empty() {
             item.sig.ident.to_string()
         } else {

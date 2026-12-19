@@ -37,74 +37,6 @@ pub fn detect_endpoints(files: &[SourceFile], framework: &DetectedFramework) -> 
     endpoints
 }
 
-fn detect_axum_endpoints(file: &SourceFile) -> Vec<Endpoint> {
-    let mut endpoints = Vec::new();
-    let source = file.source();
-
-    // Look for Router::new().route() patterns
-    // and handler functions with axum extractors
-    for (line_num, line) in source.lines().enumerate() {
-        let line = line.trim();
-
-        // Match .route("/path", method(handler))
-        if let Some(captures) = parse_axum_route(line) {
-            let handler = captures.handler;
-            // Find the actual function definition line, not the route registration line
-            let fn_line = find_function_definition_line(source, &handler).unwrap_or(line_num + 1);
-            endpoints.push(Endpoint {
-                method: captures.method,
-                path: captures.path,
-                handler: handler.clone(),
-                location: Location {
-                    file: file.path().to_path_buf(),
-                    line: fn_line,
-                    column: 1,
-                    function_name: handler,
-                },
-                framework: "axum".to_string(),
-            });
-        }
-    }
-
-    endpoints
-}
-
-struct RouteCapture {
-    method: String,
-    path: String,
-    handler: String,
-}
-
-fn parse_axum_route(line: &str) -> Option<RouteCapture> {
-    // Simple pattern matching for .route("/path", get(handler))
-    if !line.contains(".route(") {
-        return None;
-    }
-
-    // Extract path
-    let path_start = line.find('"')? + 1;
-    let path_end = line[path_start..].find('"')? + path_start;
-    let path = line[path_start..path_end].to_string();
-
-    // Extract method and handler
-    let methods = ["get", "post", "put", "delete", "patch", "head", "options"];
-    for method in methods {
-        let pattern = format!("{method}(");
-        if let Some(pos) = line.find(&pattern) {
-            let handler_start = pos + pattern.len();
-            let handler_end = line[handler_start..].find(')')? + handler_start;
-            let handler = line[handler_start..handler_end].trim().to_string();
-            return Some(RouteCapture {
-                method: method.to_uppercase(),
-                path,
-                handler,
-            });
-        }
-    }
-
-    None
-}
-
 fn detect_actix_endpoints(file: &SourceFile) -> Vec<Endpoint> {
     let mut endpoints = Vec::new();
     let source = file.source();
@@ -248,23 +180,28 @@ fn extract_function_name(line: &str) -> Option<String> {
     }
 }
 
-/// Find the line number where a function is defined
-fn find_function_definition_line(source: &str, fn_name: &str) -> Option<usize> {
-    for (line_num, line) in source.lines().enumerate() {
-        let trimmed = line.trim();
+/// Read route registrations from the syntax tree so examples in comments,
+/// string literals and line breaks cannot move a fix onto the router.
+fn detect_axum_endpoints(file: &SourceFile) -> Vec<Endpoint> {
+    use crate::framework::web::{AxumDetector, FrameworkDetector};
 
-        // Look for function definitions
-        if trimmed.starts_with("pub async fn ")
-            || trimmed.starts_with("async fn ")
-            || trimmed.starts_with("pub fn ")
-            || trimmed.starts_with("fn ")
-        {
-            if let Some(name) = extract_function_name(trimmed) {
-                if name == fn_name {
-                    return Some(line_num + 1); // 1-based line number
-                }
+    AxumDetector::new()
+        .extract_endpoints(&file.syntax_tree)
+        .into_iter()
+        .map(|route| {
+            Endpoint {
+                method: route.method.as_str().to_owned(),
+                path: route.path,
+                handler: route.handler.clone(),
+                // Only the resolved declaration can supply an editable line number.
+                location: Location {
+                    file: file.path().to_owned(),
+                    line: 0,
+                    column: 1,
+                    function_name: route.handler,
+                },
+                framework: "axum".into(),
             }
-        }
-    }
-    None
+        })
+        .collect()
 }

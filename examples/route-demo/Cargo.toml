@@ -1,0 +1,11 @@
+[package]
+name = "route-demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+tracing = "0.1"
+
+[workspace]

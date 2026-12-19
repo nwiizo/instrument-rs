@@ -18,17 +18,13 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use instrument_rs::call_graph::{GraphBuilder, CallGraph};
-//! use std::path::PathBuf;
+//! ```
+//! use instrument_rs::call_graph::GraphBuilder;
 //!
-//! // Build a call graph from source files
-//! let mut builder = GraphBuilder::new();
-//! let graph = builder.build_from_directory(&PathBuf::from("src"))?;
-//!
-//! // Analyze the graph
-//! println!("Total functions: {}", graph.node_count());
-//! println!("Total calls: {}", graph.edge_count());
+//! let project = tempfile::tempdir()?;
+//! std::fs::write(project.path().join("main.rs"), "fn main() { work(); } fn work() {}")?;
+//! let graph = GraphBuilder::new().build_from_directory(project.path())?;
+//! assert!(graph.find_reachable("main").contains("work"));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

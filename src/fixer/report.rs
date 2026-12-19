@@ -17,7 +17,12 @@ pub fn format_report(result: &FixResult, use_colors: bool) -> String {
     // Summary
     output.push_str(&format!("Total gaps: {}\n", result.total_gaps));
 
-    if result.applied > 0 {
+    let preview = result
+        .files
+        .iter()
+        .flat_map(|f| &f.attempts)
+        .any(|attempt| matches!(attempt.status, FixStatus::DryRun));
+    if result.applied > 0 && !preview {
         let applied_str = if use_colors {
             format!("Applied: {}", result.applied).green().to_string()
         } else {

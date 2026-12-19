@@ -30,7 +30,7 @@ impl OutputFormatter for MermaidFormatter {
             ));
 
             // Connect to handler
-            let handler_id = sanitize_id(&endpoint.handler);
+            let handler_id = sanitize_id(&endpoint.location.function_name);
             output.push_str(&format!("    {node_id} --> {handler_id}\n"));
         }
 

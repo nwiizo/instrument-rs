@@ -32,7 +32,6 @@ impl AxumDetector {
                 "Extension".to_string(),
                 "Form".to_string(),
                 "Bytes".to_string(),
-                "String".to_string(),
                 "State".to_string(),
                 "ConnectInfo".to_string(),
                 "Host".to_string(),
@@ -47,7 +46,9 @@ impl AxumDetector {
 
     /// Check if a type is an Axum extractor
     pub fn is_extractor(&self, ty: &str) -> bool {
-        self.extractors.iter().any(|e| ty.contains(e))
+        let outer = ty.split('<').next().unwrap_or(ty);
+        let name = outer.rsplit("::").next().unwrap_or(outer).trim();
+        self.extractors.iter().any(|extractor| name == extractor)
     }
 
     /// Extract HTTP method from a method call
@@ -67,25 +68,30 @@ impl AxumDetector {
 
     /// Parse handler parameters from function signature
     fn parse_handler_params(&self, sig: &Signature) -> Vec<HandlerParam> {
-        let mut params = Vec::new();
-
-        for input in &sig.inputs {
-            if let syn::FnArg::Typed(pat_type) = input {
-                if let Pat::Ident(pat_ident) = &*pat_type.pat {
-                    let name = pat_ident.ident.to_string();
-                    let ty = quote::quote!(#pat_type.ty).to_string();
-                    let is_extractor = self.is_extractor(&ty);
-
-                    params.push(HandlerParam {
-                        name,
-                        ty,
-                        is_extractor,
-                    });
-                }
-            }
-        }
-
-        params
+        sig.inputs
+            .iter()
+            .filter_map(|input| {
+                let syn::FnArg::Typed(param) = input else {
+                    return None;
+                };
+                let pat = param.pat.as_ref();
+                let name = match pat {
+                    Pat::Ident(ident) => ident.ident.to_string(),
+                    Pat::TupleStruct(tuple) if tuple.elems.len() == 1 => {
+                        let inner = &tuple.elems[0];
+                        quote::quote!(#inner).to_string()
+                    }
+                    _ => quote::quote!(#pat).to_string(),
+                };
+                let ty = param.ty.as_ref();
+                let ty = quote::quote!(#ty).to_string();
+                Some(HandlerParam {
+                    name,
+                    is_extractor: self.is_extractor(&ty),
+                    ty,
+                })
+            })
+            .collect()
     }
 
     /// Extract return type as string
@@ -159,19 +165,30 @@ impl FrameworkDetector for AxumDetector {
     }
 
     fn analyze_router(&self, item: &Item) -> Option<RouterInfo> {
-        match item {
-            Item::Fn(item_fn) => {
-                let mut visitor = RouterVisitor::new(self);
-                visitor.visit_item_fn(item_fn);
-                visitor.router_info
-            }
-            Item::Impl(item_impl) => {
-                let mut visitor = RouterVisitor::new(self);
-                visitor.visit_item_impl(item_impl);
-                visitor.router_info
-            }
-            _ => None,
+        let mut visitor = EndpointVisitor::new(self);
+        visitor.visit_item(item);
+        if !visitor.has_router && visitor.endpoints.is_empty() {
+            return None;
         }
+        Some(RouterInfo {
+            name: match item {
+                Item::Fn(function) => function.sig.ident.to_string(),
+                _ => "router".into(),
+            },
+            base_path: None,
+            routes: visitor
+                .endpoints
+                .into_iter()
+                .map(|endpoint| RouteInfo {
+                    method: endpoint.method,
+                    path: endpoint.path,
+                    handler: endpoint.handler,
+                    middleware: endpoint.middleware,
+                })
+                .collect(),
+            middleware: visitor.layers,
+            nested_routers: visitor.nests,
+        })
     }
 
     fn detect_handler(&self, function: &ItemFn) -> Option<HandlerInfo> {
@@ -185,7 +202,9 @@ impl FrameworkDetector for AxumDetector {
             || return_type.contains("Result")
             || return_type.contains("Json")
             || return_type.contains("Html")
-            || return_type.contains("StatusCode");
+            || return_type.contains("StatusCode")
+            || return_type == "String"
+            || return_type.ends_with(" str");
 
         if !is_handler && return_type != "()" {
             return None;
@@ -209,11 +228,14 @@ impl FrameworkDetector for AxumDetector {
     }
 }
 
-/// Visitor for finding HTTP endpoints in the AST
+/// Walk router chains from the receiver outward to preserve registration order.
 struct EndpointVisitor<'a> {
     detector: &'a AxumDetector,
     endpoints: Vec<Endpoint>,
     current_module: Vec<String>,
+    has_router: bool,
+    layers: Vec<String>,
+    nests: Vec<String>,
 }
 
 impl<'a> EndpointVisitor<'a> {
@@ -222,165 +244,97 @@ impl<'a> EndpointVisitor<'a> {
             detector,
             endpoints: Vec::new(),
             current_module: Vec::new(),
+            has_router: false,
+            layers: Vec::new(),
+            nests: Vec::new(),
         }
     }
 
-    /// Process a router method call to extract endpoint information
-    fn process_router_call(&mut self, expr: &ExprMethodCall) {
-        if let Some(method) = self
-            .detector
-            .extract_method_from_call(&expr.method.to_string())
-        {
-            // Extract path from first argument
-            let path = if let Some(arg) = expr.args.first() {
-                if let Expr::Lit(expr_lit) = arg {
-                    if let Lit::Str(lit_str) = &expr_lit.lit {
-                        Some(lit_str.value())
-                    } else {
-                        None
+    fn register(&mut self, path: &str, method: &syn::Ident, handler: Option<&Expr>) {
+        let Some(method) = self.detector.extract_method_from_call(&method.to_string()) else {
+            return;
+        };
+        let Some(Expr::Path(handler)) = handler else {
+            return;
+        };
+        self.endpoints.push(Endpoint {
+            method,
+            path: path.to_owned(),
+            handler: handler
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::"),
+            module_path: self.current_module.clone(),
+            line: handler.path.segments[0].ident.span().start().line,
+            middleware: Vec::new(),
+            documentation: None,
+        });
+    }
+
+    fn register_methods(&mut self, path: &str, expr: &Expr) {
+        match expr {
+            Expr::Call(call) => {
+                if let Expr::Path(func) = call.func.as_ref() {
+                    if let Some(method) = func.path.segments.last() {
+                        self.register(path, &method.ident, call.args.first());
                     }
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
-
-            // Extract handler from second argument
-            let handler = if expr.args.len() > 1 {
-                if let Some(Expr::Path(expr_path)) = expr.args.iter().nth(1) {
-                    Some(quote::quote!(#expr_path).to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let (Some(path), Some(handler)) = (path, handler) {
-                self.endpoints.push(Endpoint {
-                    method,
-                    path,
-                    handler,
-                    module_path: self.current_module.clone(),
-                    line: 0, // Would need span information for accurate line numbers
-                    middleware: Vec::new(),
-                    documentation: None,
-                });
             }
+            Expr::MethodCall(call) => {
+                self.register_methods(path, &call.receiver);
+                self.register(path, &call.method, call.args.first());
+            }
+            _ => {}
         }
     }
 }
 
-impl<'a> Visit<'_> for EndpointVisitor<'a> {
-    fn visit_expr_method_call(&mut self, expr: &ExprMethodCall) {
-        // Look for router method calls like router.get("/path", handler)
-        self.process_router_call(expr);
+impl Visit<'_> for EndpointVisitor<'_> {
+    fn visit_expr_call(&mut self, call: &syn::ExprCall) {
+        if let Expr::Path(func) = call.func.as_ref() {
+            let mut segments = func.path.segments.iter().rev();
+            if segments.next().is_some_and(|s| s.ident == "new")
+                && segments.next().is_some_and(|s| s.ident == "Router")
+            {
+                self.has_router = true;
+            }
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
 
-        // Continue visiting nested expressions
-        syn::visit::visit_expr_method_call(self, expr);
+    fn visit_expr_method_call(&mut self, call: &ExprMethodCall) {
+        syn::visit::visit_expr_method_call(self, call);
+        if call.method == "layer" || call.method == "route_layer" {
+            if let Some(layer) = call.args.first() {
+                self.layers.push(quote::quote!(#layer).to_string());
+            }
+            return;
+        }
+        let Some(Expr::Lit(lit)) = call.args.first() else {
+            return;
+        };
+        let Lit::Str(path) = &lit.lit else {
+            return;
+        };
+        let Some(target) = call.args.get(1) else {
+            return;
+        };
+        if call.method == "route" {
+            self.register_methods(&path.value(), target);
+        } else if call.method == "nest" {
+            self.nests.push(path.value());
+        } else {
+            self.register(&path.value(), &call.method, Some(target));
+        }
     }
 
     fn visit_item_mod(&mut self, module: &syn::ItemMod) {
-        // Track module path
         self.current_module.push(module.ident.to_string());
         syn::visit::visit_item_mod(self, module);
         self.current_module.pop();
-    }
-}
-
-/// Visitor for analyzing router configurations
-struct RouterVisitor<'a> {
-    detector: &'a AxumDetector,
-    router_info: Option<RouterInfo>,
-    current_router: Option<String>,
-}
-
-impl<'a> RouterVisitor<'a> {
-    fn new(detector: &'a AxumDetector) -> Self {
-        Self {
-            detector,
-            router_info: None,
-            current_router: None,
-        }
-    }
-
-    /// Process Router::new() calls
-    fn process_router_new(&mut self, expr: &ExprMethodCall) {
-        if let Expr::Path(path) = &*expr.receiver {
-            let path_str = quote::quote!(#path).to_string();
-            if path_str.contains("Router") && expr.method == "new" {
-                // Found Router::new()
-                self.router_info = Some(RouterInfo {
-                    name: "router".to_string(),
-                    base_path: None,
-                    routes: Vec::new(),
-                    middleware: Vec::new(),
-                    nested_routers: Vec::new(),
-                });
-            }
-        }
-    }
-
-    /// Process route registration calls
-    fn process_route_registration(&mut self, expr: &ExprMethodCall) {
-        if let Some(router_info) = &mut self.router_info {
-            if let Some(method) = self
-                .detector
-                .extract_method_from_call(&expr.method.to_string())
-            {
-                // Extract path and handler
-                if expr.args.len() >= 2 {
-                    let path = if let Expr::Lit(expr_lit) = &expr.args[0] {
-                        if let Lit::Str(lit_str) = &expr_lit.lit {
-                            Some(lit_str.value())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    let handler = if let Expr::Path(expr_path) = &expr.args[1] {
-                        Some(quote::quote!(#expr_path).to_string())
-                    } else {
-                        None
-                    };
-
-                    if let (Some(path), Some(handler)) = (path, handler) {
-                        router_info.routes.push(RouteInfo {
-                            method,
-                            path,
-                            handler,
-                            middleware: Vec::new(),
-                        });
-                    }
-                }
-            }
-
-            // Check for nest() calls
-            if expr.method == "nest" && expr.args.len() >= 2 {
-                if let Expr::Lit(expr_lit) = &expr.args[0] {
-                    if let Lit::Str(lit_str) = &expr_lit.lit {
-                        router_info.base_path = Some(lit_str.value());
-                    }
-                }
-            }
-
-            // Check for layer() calls (middleware)
-            if expr.method == "layer" {
-                router_info.middleware.push("layer".to_string());
-            }
-        }
-    }
-}
-
-impl<'a> Visit<'_> for RouterVisitor<'a> {
-    fn visit_expr_method_call(&mut self, expr: &ExprMethodCall) {
-        self.process_router_new(expr);
-        self.process_route_registration(expr);
-
-        syn::visit::visit_expr_method_call(self, expr);
     }
 }
 
@@ -390,7 +344,6 @@ mod tests {
     use syn::parse_quote;
 
     #[test]
-    #[ignore = "Framework detection needs implementation"]
     fn test_axum_detector_creation() {
         let detector = AxumDetector::new();
         assert_eq!(detector.name(), "Axum");
@@ -414,7 +367,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Framework detection needs implementation"]
     fn test_handler_detection() {
         let detector = AxumDetector::new();
 
@@ -432,7 +384,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Framework detection needs implementation"]
     fn test_endpoint_extraction() {
         let detector = AxumDetector::new();
 

@@ -29,18 +29,13 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use instrument_rs::patterns::{PatternMatcher, PatternSet};
+//! ```
+//! use instrument_rs::patterns::{Category, PatternMatcher};
 //!
-//! // Load default patterns
-//! let patterns = PatternSet::default();
-//! let matcher = PatternMatcher::new(patterns);
-//!
-//! // Match against a function
-//! let matches = matcher.match_function("process_payment", &[]);
-//! for m in matches {
-//!     println!("Found {:?} pattern", m.category);
-//! }
+//! let matcher = PatternMatcher::new();
+//! let result = matcher.analyze_source("#[test] fn test_sum() { assert_eq!(2 + 2, 4); }");
+//! assert_eq!(result.category, Category::UnitTest);
+//! assert!(result.is_confident(0.9));
 //! ```
 //!
 //! # Custom Patterns

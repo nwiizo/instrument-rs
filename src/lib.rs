@@ -144,36 +144,116 @@ impl Analyzer {
     ///
     /// Returns an error if file reading or parsing fails
     pub fn analyze<P: AsRef<Path>>(&self, paths: &[P]) -> Result<AnalysisResult> {
+        self.analyze_scoped(paths, None, false)
+    }
+
+    /// Restrict every analysis stage, including fix generation, to matching files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the filter selects no Rust files or a selected file
+    /// cannot be parsed. Use the endpoint flag to restrict call traversal to handlers.
+    pub fn analyze_scoped<P: AsRef<Path>>(
+        &self,
+        paths: &[P],
+        filter: Option<&regex::Regex>,
+        trace_from_endpoints: bool,
+    ) -> Result<AnalysisResult> {
         // 0. Analyze project dependencies for context-aware detection
         let project_root = paths.first().map(|p| p.as_ref()).unwrap_or(Path::new("."));
-        let dependencies = ProjectDependencies::from_manifest(project_root).unwrap_or_default();
+        let manifest = project_root
+            .ancestors()
+            .map(|dir| dir.join("Cargo.toml"))
+            .find(|path| path.is_file());
+        let dependencies = manifest
+            .and_then(|path| ProjectDependencies::from_manifest(&path).ok())
+            .unwrap_or_default();
         let context = DetectionContext::from_deps(dependencies);
 
         // 1. Collect all Rust files
         let files = self.collect_files(paths)?;
 
         // 2. Parse files sequentially (syn types don't implement Send)
-        let parsed: Vec<_> = files
+        let parsed = files
             .iter()
-            .filter_map(|f| self.parse_file(f).ok())
-            .collect();
+            .filter(|path| {
+                filter
+                    .is_none_or(|pattern| path.to_str().is_some_and(|name| pattern.is_match(name)))
+            })
+            .map(|path| self.parse_file(path))
+            .collect::<Result<Vec<_>>>()?;
+        if parsed.is_empty() {
+            let message = if filter.is_some() {
+                "--filter-path matched no Rust files"
+            } else {
+                "no Rust files found"
+            };
+            return Err(Error::Generic(message.into()));
+        }
 
         // 3. Build call graph
         let mut graph_builder = GraphBuilder::new();
         for source in &parsed {
             graph_builder.add_parsed_file(source)?;
         }
-        let call_graph = graph_builder.build()?;
+        for source in &parsed {
+            graph_builder.trace_parsed(source);
+        }
+        let mut call_graph = graph_builder.build()?;
 
         // 4. Detect framework and endpoints (use deps for framework hint)
-        let framework = self.detect_framework_with_context(&parsed, &context);
-        let endpoints = self.detect_endpoints(&parsed, &framework);
+        use config::FrameworkType;
+        use framework::DetectedFramework;
+        let framework = match self.config.framework {
+            FrameworkType::Auto => self.detect_framework_with_context(&parsed, &context),
+            FrameworkType::Axum => DetectedFramework::Axum,
+            FrameworkType::Actix => DetectedFramework::Actix,
+            FrameworkType::Rocket => DetectedFramework::Rocket,
+            FrameworkType::Tonic => DetectedFramework::Tonic,
+        };
+        let mut endpoints = self.detect_endpoints(&parsed, &framework);
+        let mut roots = Vec::new();
+        for endpoint in &mut endpoints {
+            let handler = endpoint.handler.trim_start_matches("crate::");
+            let mut candidates = call_graph.nodes().filter(|node| {
+                node.line().is_some()
+                    && if handler.contains("::") {
+                        node.id == handler
+                    } else {
+                        node.name == handler
+                            && node.file().as_ref() == Some(&endpoint.location.file)
+                    }
+            });
+            if let Some(node) = candidates.next() {
+                if candidates.next().is_none() {
+                    endpoint.location.file = node.file().unwrap_or_default();
+                    endpoint.location.line = node.line().unwrap_or_default();
+                    endpoint.location.function_name.clone_from(&node.id);
+                    roots.push(node.id.clone());
+                }
+            }
+        }
+        if trace_from_endpoints {
+            if roots.is_empty() {
+                return Err(Error::Generic(
+                    "no endpoint handlers resolved in selected files".into(),
+                ));
+            }
+            call_graph = call_graph.reachable_subgraph(&roots, self.config.max_depth);
+        }
 
         // 5. Match patterns with dependency context
         let patterns = self.match_patterns_with_context(&call_graph, &context);
 
         // 6. Detect instrumentation points
-        let points = self.detect_instrumentation_points(&call_graph, &endpoints, &patterns);
+        let mut points = self.detect_instrumentation_points(&call_graph, &endpoints, &patterns);
+        let mut locations = std::collections::HashSet::new();
+        points.retain(|point| {
+            let loc = &point.location;
+            loc.line > 0
+                && !loc.file.as_os_str().is_empty()
+                && locations.insert((loc.file.clone(), loc.line, loc.function_name.clone()))
+        });
 
         // 7. Detect existing instrumentation
         let existing_instrumentation = detector::existing::detect_existing_instrumentation(&parsed);
@@ -189,7 +269,10 @@ impl Analyzer {
         // 10. Compute stats
         let stats = AnalysisStats {
             total_files: parsed.len(),
-            total_functions: call_graph.node_count(),
+            total_functions: call_graph
+                .nodes()
+                .filter(|node| node.line().is_some())
+                .count(),
             total_lines: parsed.iter().map(|p| p.line_count()).sum(),
             endpoints_count: endpoints.len(),
             instrumentation_points: points.len(),
@@ -219,32 +302,37 @@ impl Analyzer {
 
         for path in paths {
             let path = path.as_ref();
+            if path.is_symlink() || !path.exists() {
+                return Err(Error::Generic(format!(
+                    "expected an existing non-symlink path: {}",
+                    path.display()
+                )));
+            }
             if path.is_file() {
                 if path.extension().is_some_and(|ext| ext == "rs") {
                     files.push(path.to_path_buf());
                 }
             } else if path.is_dir() {
-                for entry in WalkDir::new(path)
-                    .follow_links(true)
-                    .into_iter()
-                    .filter_map(|e| e.ok())
-                {
-                    let p = entry.path();
-                    if p.extension().is_some_and(|ext| ext == "rs") {
-                        // Skip excluded patterns
-                        let should_exclude = self
+                for entry in WalkDir::new(path).into_iter().filter_entry(|entry| {
+                    entry.depth() == 0
+                        || !entry.file_type().is_dir()
+                        || !self
                             .config
                             .exclude_patterns
                             .iter()
-                            .any(|pattern| p.to_string_lossy().contains(pattern));
-                        if !should_exclude {
-                            files.push(p.to_path_buf());
-                        }
+                            .any(|p| entry.file_name() == std::ffi::OsStr::new(p))
+                }) {
+                    let entry = entry.map_err(|e| Error::Generic(e.to_string()))?;
+                    let p = entry.path();
+                    if entry.file_type().is_file() && p.extension().is_some_and(|ext| ext == "rs") {
+                        files.push(p.to_path_buf());
                     }
                 }
             }
         }
 
+        files.sort();
+        files.dedup();
         Ok(files)
     }
 
@@ -320,129 +408,25 @@ impl Analyzer {
         detector::endpoint::detect_endpoints(parsed, framework_type)
     }
 
-    fn match_patterns(&self, graph: &CallGraph) -> Vec<patterns::MatchResult> {
-        // Pattern matching based on function names in the call graph
-        let mut results = Vec::new();
-
-        for node_name in graph.node_names() {
-            if let Some(node) = graph.get_node(&node_name) {
-                let mut result = patterns::MatchResult::with_location(
-                    node.file().unwrap_or_default(),
-                    node_name.clone(),
-                    node.line().unwrap_or(0),
-                );
-
-                // Database patterns
-                if matches_db_pattern(&node_name) {
-                    result.category = patterns::Category::Database;
-                    result.confidence = 0.9;
-                    results.push(result);
-                    continue;
-                }
-
-                // HTTP client patterns
-                if matches_http_pattern(&node_name) {
-                    result.category = patterns::Category::HttpClient;
-                    result.confidence = 0.85;
-                    results.push(result);
-                    continue;
-                }
-
-                // Error handling patterns
-                if matches_error_pattern(&node_name) {
-                    result.category = patterns::Category::ErrorHandling;
-                    result.confidence = 0.8;
-                    results.push(result);
-                    continue;
-                }
-
-                // Business logic patterns
-                if matches_business_pattern(&node_name) {
-                    result.category = patterns::Category::BusinessLogic;
-                    result.confidence = 0.7;
-                    results.push(result);
-                }
-            }
-        }
-
-        results
-    }
-
-    /// Match patterns with dependency context for smarter detection
-    ///
-    /// This method uses project dependency information to:
-    /// - Avoid false positives (e.g., "get_user" won't be HTTP if no reqwest)
-    /// - Boost confidence for known patterns (e.g., DB patterns if sqlx is used)
     fn match_patterns_with_context(
         &self,
         graph: &CallGraph,
         context: &DetectionContext,
     ) -> Vec<patterns::MatchResult> {
-        let mut results = Vec::new();
-
-        for node_name in graph.node_names() {
-            if let Some(node) = graph.get_node(&node_name) {
+        graph
+            .nodes()
+            .filter_map(|node| {
+                let (category, confidence) = classify_operation(&node.id, context)?;
                 let mut result = patterns::MatchResult::with_location(
                     node.file().unwrap_or_default(),
-                    node_name.clone(),
+                    node.id.clone(),
                     node.line().unwrap_or(0),
                 );
-
-                // Database patterns - only if project uses a DB crate
-                if context.is_likely_db_operation(&node_name) {
-                    result.category = patterns::Category::Database;
-                    result.confidence = context.db_priority;
-                    results.push(result);
-                    continue;
-                }
-
-                // HTTP client patterns - only if project uses an HTTP client
-                if context.is_likely_http_call(&node_name) {
-                    result.category = patterns::Category::HttpClient;
-                    result.confidence = context.http_priority;
-                    results.push(result);
-                    continue;
-                }
-
-                // Cache patterns - only if project uses a cache crate
-                if context.is_likely_cache_operation(&node_name) {
-                    result.category = patterns::Category::Cache;
-                    result.confidence = context.cache_priority;
-                    results.push(result);
-                    continue;
-                }
-
-                // Error handling patterns (always relevant)
-                if matches_error_pattern(&node_name) {
-                    result.category = patterns::Category::ErrorHandling;
-                    result.confidence = 0.8;
-                    results.push(result);
-                    continue;
-                }
-
-                // Business logic patterns (always relevant)
-                if matches_business_pattern(&node_name) {
-                    result.category = patterns::Category::BusinessLogic;
-                    result.confidence = 0.7;
-                    results.push(result);
-                    continue;
-                }
-
-                // Fallback: use old naive patterns if context check passed
-                // This handles cases where deps weren't detected but source shows usage
-                if matches_db_pattern(&node_name) && context.deps.has_database() {
-                    result.category = patterns::Category::Database;
-                    result.confidence = 0.7; // Lower confidence for fallback
-                    results.push(result);
-                } else if matches_http_pattern(&node_name) && context.deps.has_http_client() {
-                    result.category = patterns::Category::HttpClient;
-                    result.confidence = 0.6; // Lower confidence for fallback
-                    results.push(result);
-                }
-            }
-        }
-
-        results
+                result.category = category;
+                result.confidence = confidence;
+                Some(result)
+            })
+            .collect()
     }
 
     fn detect_instrumentation_points(
@@ -466,9 +450,12 @@ impl Analyzer {
             // Check if this point has existing instrumentation
             let has_existing = existing.iter().any(|e| {
                 e.location.file == point.location.file
-                    && (e.location.line == point.location.line
-                        || e.location.line == point.location.line.saturating_sub(1)
-                        || e.location.line == point.location.line + 1)
+                    && e.location.line == point.location.line
+                    && matches!(
+                        e.kind,
+                        detector::ExistingKind::TracingInstrument
+                            | detector::ExistingKind::ManualSpan
+                    )
             });
 
             if !has_existing {
@@ -486,7 +473,7 @@ impl Analyzer {
                         point.kind.name()
                     ),
                     suggested_fix: format!(
-                        "#[instrument(name = \"{}\")]",
+                        "#[tracing::instrument(name = {:?}, skip_all)]",
                         point.suggested_span_name
                     ),
                     severity,
@@ -498,81 +485,33 @@ impl Analyzer {
     }
 }
 
-// Pattern matching helpers
-fn matches_db_pattern(name: &str) -> bool {
-    let db_patterns = [
-        "query",
-        "execute",
-        "fetch",
-        "insert",
-        "update",
-        "delete",
-        "select",
-        "transaction",
-        "commit",
-        "rollback",
-        "connect",
-        "pool",
-        "database",
-        "db_",
-        "_db",
-        "sql",
-        "postgres",
-        "mysql",
-        "sqlite",
-        "redis",
-        "mongo",
-        "dynamo",
-    ];
-    let lower = name.to_lowercase();
-    db_patterns.iter().any(|p| lower.contains(p))
-}
+/// Prefer dependency-specific matches, then application logic, then
+/// broader names only if the corresponding dependency is present.
+fn classify_operation(name: &str, context: &DetectionContext) -> Option<(patterns::Category, f64)> {
+    use patterns::Category::{BusinessLogic, Cache, Database, ErrorHandling, HttpClient};
 
-fn matches_http_pattern(name: &str) -> bool {
-    let http_patterns = [
-        "request",
-        "response",
-        "http",
-        "fetch",
-        "call_api",
-        "send_request",
-        "client",
-        "get_",
-        "post_",
-        "put_",
-        "delete_",
-        "patch_",
-        "api_call",
-        "remote",
-        "external",
-    ];
-    let lower = name.to_lowercase();
-    http_patterns.iter().any(|p| lower.contains(p))
-}
+    if context.is_likely_db_operation(name) {
+        return Some((Database, context.db_priority));
+    }
+    if context.is_likely_http_call(name) {
+        return Some((HttpClient, context.http_priority));
+    }
+    if context.is_likely_cache_operation(name) {
+        return Some((Cache, context.cache_priority));
+    }
 
-fn matches_error_pattern(name: &str) -> bool {
-    let error_patterns = [
-        "error",
-        "handle_error",
-        "map_err",
-        "on_error",
-        "catch",
-        "recover",
-        "fallback",
-        "retry",
-        "validate",
-    ];
     let lower = name.to_lowercase();
-    error_patterns.iter().any(|p| lower.contains(p))
-}
-
-fn matches_business_pattern(name: &str) -> bool {
-    let business_patterns = [
+    let matches_any = |terms: &[&str]| terms.iter().any(|term| lower.contains(term));
+    if matches_any(&[
+        "error", "map_err", "catch", "recover", "fallback", "retry", "validate",
+    ]) {
+        return Some((ErrorHandling, 0.8));
+    }
+    if matches_any(&[
         "process",
         "handle",
         "create",
         "calculate",
-        "validate",
         "authorize",
         "authenticate",
         "payment",
@@ -583,12 +522,59 @@ fn matches_business_pattern(name: &str) -> bool {
         "logout",
         "subscribe",
         "publish",
-    ];
-    let lower = name.to_lowercase();
-    business_patterns.iter().any(|p| lower.contains(p))
+    ]) {
+        return Some((BusinessLogic, 0.7));
+    }
+    if context.deps.has_database()
+        && matches_any(&[
+            "connect", "database", "db_", "_db", "sql", "postgres", "redis", "mongo", "dynamo",
+        ])
+    {
+        return Some((Database, 0.7));
+    }
+    if context.deps.has_http_client()
+        && matches_any(&[
+            "request", "response", "http", "fetch", "client", "get_", "post_", "put_", "delete_",
+            "patch_", "remote", "external",
+        ])
+    {
+        return Some((HttpClient, 0.6));
+    }
+    None
 }
 
-// Keep backward compatibility alias
 /// Alias for `Analyzer` for backward compatibility
 #[deprecated(since = "0.2.0", note = "Use `Analyzer` instead")]
 pub type Instrumentor = Analyzer;
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+    use crate::dependencies::{DatabaseCrate, HttpClientCrate};
+    use crate::patterns::Category;
+
+    #[test]
+    fn dependencies_and_match_strength_determine_precedence() {
+        let mut deps = ProjectDependencies::default();
+        let without_clients = DetectionContext::from_deps(ProjectDependencies::default());
+        assert_eq!(classify_operation("get_user", &without_clients), None);
+        assert_eq!(classify_operation("db_connect", &without_clients), None);
+        deps.http_clients.insert(HttpClientCrate::Reqwest);
+        deps.databases.insert(DatabaseCrate::Sqlx);
+        let context = DetectionContext::from_deps(deps);
+        for (name, expected, confidence) in [
+            ("fetch_from_client", Category::Database, context.db_priority),
+            ("send_request", Category::HttpClient, context.http_priority),
+            ("VALIDATE_ORDER", Category::ErrorHandling, 0.8),
+            ("get_order", Category::BusinessLogic, 0.7),
+            ("db_connect", Category::Database, 0.7),
+            ("get_user", Category::HttpClient, 0.6),
+        ] {
+            assert_eq!(
+                classify_operation(name, &context),
+                Some((expected, confidence)),
+                "{name}"
+            );
+        }
+    }
+}

@@ -5,7 +5,6 @@ use std::fs;
 use tempfile::TempDir;
 
 #[test]
-#[ignore = "Module path resolution needs improvement"]
 fn test_simple_call_graph() {
     let temp_dir = TempDir::new().unwrap();
     let src_dir = temp_dir.path().join("src");

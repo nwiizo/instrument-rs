@@ -41,7 +41,7 @@ pub fn plan_insertions(source: &str, gaps: &[&InstrumentationGap]) -> Vec<Planne
     }
 
     // Sort by line number descending (process bottom-up to maintain line numbers)
-    insertions.sort_by(|a, b| b.target_line.cmp(&a.target_line));
+    insertions.sort_by_key(|a| std::cmp::Reverse(a.target_line));
 
     insertions
 }
@@ -67,49 +67,7 @@ fn find_insertion_point(lines: &[&str], fn_line: usize) -> (usize, String) {
         .take_while(|c| c.is_whitespace())
         .collect();
 
-    // Walk backwards to find where to insert
-    // We want to insert after doc comments and other attributes, but before fn
-    let mut insert_at = fn_idx;
-
-    for i in (0..fn_idx).rev() {
-        let line = lines[i].trim();
-
-        if line.starts_with("///") || line.starts_with("//!") {
-            // Doc comment - continue going up
-            continue;
-        } else if line.starts_with("#[") {
-            // Check if it's already an instrument attribute
-            if line.contains("instrument") {
-                // Already has instrument, insert right before fn
-                insert_at = fn_idx;
-                break;
-            }
-            // Other attribute - insert after the first line of attributes
-            // but we need to find where the attribute block starts
-            continue;
-        } else if line.is_empty() {
-            // Blank line - this is a good boundary
-            insert_at = i + 1;
-            break;
-        } else {
-            // Some other code - insert after this
-            insert_at = i + 1;
-            break;
-        }
-    }
-
-    // If we're at the function line, check if there are attributes above
-    // and if so, insert between the last attribute and the function
-    if insert_at == fn_idx && fn_idx > 0 {
-        let prev_line = lines[fn_idx - 1].trim();
-        if prev_line.starts_with("#[") && !prev_line.contains("instrument") {
-            // There's an attribute right above, insert between it and fn
-            insert_at = fn_idx;
-        }
-    }
-
-    // Convert back to 1-based
-    (insert_at + 1, indentation)
+    (fn_line, indentation)
 }
 
 /// Extract just the #[instrument(...)] line from the suggested fix
@@ -143,9 +101,14 @@ pub fn apply_insertions(source: &str, insertions: &[PlannedInsertion]) -> String
     }
 
     // Preserve original trailing newline
-    let mut result = lines.join("\n");
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut result = lines.join(newline);
     if source.ends_with('\n') {
-        result.push('\n');
+        result.push_str(newline);
     }
 
     result

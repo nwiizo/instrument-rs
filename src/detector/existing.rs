@@ -21,17 +21,18 @@ pub fn detect_existing_instrumentation(files: &[SourceFile]) -> Vec<ExistingInst
 }
 
 fn detect_in_file(file: &SourceFile) -> Vec<ExistingInstrumentation> {
-    let mut results = Vec::new();
+    use syn::visit::Visit;
+    let mut attributes = InstrumentAttributes {
+        file,
+        results: Vec::new(),
+    };
+    attributes.visit_file(&file.syntax_tree);
+    let mut results = attributes.results;
     let source = file.source();
     let path = file.path().to_path_buf();
 
     for (line_num, line) in source.lines().enumerate() {
         let trimmed = line.trim();
-
-        // Detect #[instrument] macro
-        if let Some(inst) = detect_instrument_macro(trimmed, &path, line_num) {
-            results.push(inst);
-        }
 
         // Detect manual span creation
         if let Some(inst) = detect_manual_span(trimmed, &path, line_num) {
@@ -52,29 +53,46 @@ fn detect_in_file(file: &SourceFile) -> Vec<ExistingInstrumentation> {
     results
 }
 
-fn detect_instrument_macro(
-    line: &str,
-    path: &PathBuf,
-    line_num: usize,
-) -> Option<ExistingInstrumentation> {
-    if !line.starts_with("#[instrument") && !line.starts_with("#[tracing::instrument") {
-        return None;
+struct InstrumentAttributes<'a> {
+    file: &'a SourceFile,
+    results: Vec<ExistingInstrumentation>,
+}
+
+impl InstrumentAttributes<'_> {
+    fn record(&mut self, attrs: &[syn::Attribute], sig: &syn::Signature) {
+        let Some(attr) = attrs.iter().find(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "instrument")
+        }) else {
+            return;
+        };
+        let text = quote::quote!(#attr).to_string();
+        self.results.push(ExistingInstrumentation {
+            location: Location {
+                file: self.file.path().to_owned(),
+                line: sig.fn_token.span.start().line,
+                column: sig.fn_token.span.start().column + 1,
+                function_name: sig.ident.to_string(),
+            },
+            kind: ExistingKind::TracingInstrument,
+            span_name: extract_instrument_name(&text),
+            quality: assess_instrument_quality(&text),
+        });
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for InstrumentAttributes<'_> {
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.record(&item.attrs, &item.sig);
+        syn::visit::visit_item_fn(self, item);
     }
 
-    let span_name = extract_instrument_name(line);
-    let quality = assess_instrument_quality(line);
-
-    Some(ExistingInstrumentation {
-        location: Location {
-            file: path.clone(),
-            line: line_num + 1,
-            column: 1,
-            function_name: String::new(), // Will be filled by caller if needed
-        },
-        kind: ExistingKind::TracingInstrument,
-        span_name,
-        quality,
-    })
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        self.record(&item.attrs, &item.sig);
+        syn::visit::visit_impl_item_fn(self, item);
+    }
 }
 
 fn detect_manual_span(
